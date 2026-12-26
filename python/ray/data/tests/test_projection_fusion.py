@@ -730,6 +730,11 @@ class TestProjectionFusion:
                 [("rename", {"a": "x"}), ("rename", {"x": "y"})],
                 {"y": 1, "b": 2, "c": 3},
             ),
+            # Overwriting a column and then renaming it must drop the original.
+            (
+                [("with_column_expr", "b", "c", 10), ("rename", {"b": "x"})],
+                {"a": 1, "x": 30, "c": 3},
+            ),
             ([("select", ["a", "b"]), ("select", ["a"])], {"a": 1}),
             (
                 [("with_column", "d", 4), ("with_column", "e", 5)],
@@ -790,6 +795,118 @@ class TestProjectionFusion:
         assert self._count_project_operators(optimized_plan) == 1
 
         assert ds.take_all() == [{"x": 1, "b": 1}]
+
+    @pytest.mark.parametrize(
+        "items,transform,expected",
+        [
+            pytest.param(
+                [{"a": 1, "b": 2, "c": 3}],
+                lambda ds: ds.map(lambda r: r)
+                .with_column("b", col("c") * 10)
+                .rename_columns({"b": "x"}),
+                [{"a": 1, "x": 30, "c": 3}],
+                id="overwrite_then_rename",
+            ),
+            pytest.param(
+                [{"a": 1, "b": 2, "c": 3}],
+                lambda ds: ds.with_column("b", col("c") * 10).rename_columns(
+                    {"b": "x"}
+                ),
+                [{"a": 1, "x": 30, "c": 3}],
+                id="overwrite_then_rename_known_schema",
+            ),
+            pytest.param(
+                [{"a": 1, "b": 2, "c": 3}],
+                lambda ds: ds.map(lambda r: r)
+                .rename_columns({"a": "x"})
+                .rename_columns({"x": "y"}),
+                [{"y": 1, "b": 2, "c": 3}],
+                id="chained_renames",
+            ),
+            pytest.param(
+                [{"a": 1, "b": 2, "c": 3}],
+                lambda ds: ds.map(lambda r: r)
+                .with_column("b", col("c") * 10)
+                .rename_columns({"b": "x"})
+                .rename_columns({"x": "b"}),
+                [{"a": 1, "b": 30, "c": 3}],
+                id="overwrite_then_rename_back",
+            ),
+            pytest.param(
+                [{"a": 1, "b": 2, "c": 3}],
+                lambda ds: ds.map(lambda r: r)
+                .with_column("b", col("c") * 10)
+                .with_column("c", col("a") * 10)
+                .rename_columns({"b": "x", "c": "y"}),
+                [{"a": 1, "x": 30, "y": 10}],
+                id="overwrite_multiple_then_rename",
+            ),
+            pytest.param(
+                [{"a": 1, "b": 2}],
+                lambda ds: ds.map(lambda r: r)
+                .with_column("c", col("b"))
+                .rename_columns({"c": "x"}),
+                [{"a": 1, "b": 2, "x": 2}],
+                id="rename_copied_column_keeps_source",
+            ),
+            pytest.param(
+                [{"a": 1, "d": 99}],
+                lambda ds: ds.map(lambda r: r)
+                .with_column("d", col("a") * 10)
+                .rename_columns({"d": "D"}),
+                [{"a": 1, "D": 10}],
+                id="rename_overwritten_existing_column",
+            ),
+            pytest.param(
+                [{"a": 1, "b": 2, "c": 3}],
+                lambda ds: ds.map(lambda r: r)
+                .with_column("d", col("c") * 10)
+                .rename_columns({"a": "A"}),
+                [{"A": 1, "b": 2, "c": 3, "d": 30}],
+                id="rename_passthrough_after_with_column",
+            ),
+        ],
+    )
+    def test_unknown_schema_projection_fusion_preserves_columns(
+        self, ray_start_regular_shared, items, transform, expected
+    ):
+        """Regression coverage for #69367 and related star()/rename fusion cases."""
+        ds = transform(ray.data.from_items(items))
+        actual = ds.to_pandas()
+        expected_df = pd.DataFrame(expected)
+        actual = actual[sorted(actual.columns)]
+        expected_df = expected_df[sorted(expected_df.columns)]
+        assert rows_same(actual, expected_df)
+
+    @pytest.mark.parametrize(
+        "transform",
+        [
+            pytest.param(
+                lambda ds: ds.with_column("b", col("c") * 10).rename_columns(
+                    {"b": "x"}
+                ),
+                id="known_schema_overwrite_then_rename",
+            ),
+            pytest.param(
+                lambda ds: ds.map(lambda r: r)
+                .rename_columns({"a": "x"})
+                .rename_columns({"x": "y"}),
+                id="unknown_schema_chained_renames",
+            ),
+            pytest.param(
+                lambda ds: ds.map(lambda r: r)
+                .with_column("d", col("c") * 10)
+                .rename_columns({"a": "A"}),
+                id="unknown_schema_rename_passthrough",
+            ),
+        ],
+    )
+    def test_safe_projection_chains_still_fuse(
+        self, ray_start_regular_shared, transform
+    ):
+        ds = transform(ray.data.from_items([{"a": 1, "b": 2, "c": 3}]))
+        optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
+        assert self._count_project_operators(optimized_plan) == 1
 
     @pytest.mark.parametrize(
         "key,value",
