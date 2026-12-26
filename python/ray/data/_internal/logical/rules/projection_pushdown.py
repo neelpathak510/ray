@@ -250,6 +250,24 @@ def _try_fuse(upstream_project: Project, downstream_project: Project) -> Project
         # it exactly once and downstream reads the materialized column.
         return downstream_project
 
+    if (
+        upstream_has_star
+        and downstream_project.has_star_expr()
+        and _downstream_renames_computed_upstream_column(
+            upstream_column_defs, downstream_project
+        )
+    ):
+        # Both projections still carry ``star()`` because the input schema is
+        # unknown. Fusion drops an upstream column definition that the
+        # downstream projection renames, then rewrites the rename against the
+        # original input. That is valid only when the upstream definition is
+        # itself a rename of an input column. If the upstream expression is
+        # computed (``with_column`` overwrite or copy), dropping it lets
+        # ``star()`` re-emit the original input column, or turns a copy into a
+        # rename of its source. Leave the two Projects unfused so each
+        # projection evaluates against the previous one's output.
+        return downstream_project
+
     # Following invariants are upheld for each ``Project`` logical op:
     #
     #   1. ``Project``s list of expressions are bound to op's input columns **only**
@@ -554,6 +572,21 @@ class ProjectionPushdown(Rule):
             )
 
         return current_project
+
+
+def _downstream_renames_computed_upstream_column(
+    upstream_column_defs: Dict[str, Expr],
+    downstream_project: Project,
+) -> bool:
+    """Return True if downstream renames a computed upstream column."""
+    downstream_renames = _extract_input_columns_renaming_mapping(
+        downstream_project.exprs
+    )
+    for source_col in downstream_renames:
+        upstream_def = upstream_column_defs.get(source_col)
+        if upstream_def is not None and not is_rename_expr(upstream_def):
+            return True
+    return False
 
 
 def _extract_input_columns_renaming_mapping(
