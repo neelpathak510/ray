@@ -1,5 +1,6 @@
 import pickle
 import sys
+from decimal import Decimal
 from typing import Union
 
 import numpy as np
@@ -135,6 +136,35 @@ class TestArrowBlockColumnAccessor:
     def test_to_pylist(self, arr, as_py):
         accessor = ArrowBlockColumnAccessor(arr)
         assert accessor.to_pylist() == arr.to_pylist()
+
+
+def test_decimal_mean_and_squared_diffs_use_unrounded_mean():
+    column = pa.chunked_array(
+        [pa.array([Decimal(1), Decimal(2)], type=pa.decimal128(10, 0))]
+    )
+    accessor = ArrowBlockColumnAccessor(column)
+    # Arrow's decimal mean rounds to the column scale (2); std needs 1.5.
+    assert accessor.mean(ignore_nulls=True) == 1.5
+    assert accessor.sum_of_squared_diffs_from_mean(
+        ignore_nulls=True, mean=1.5
+    ) == pytest.approx(0.5)
+
+    table = pa.table({"A": column})
+    # TableBlockAccessor must pass the caller mean through; otherwise squared
+    # diffs are taken from Arrow's rounded decimal mean.
+    assert ArrowBlockAccessor(table).sum_of_squared_diffs_from_mean(
+        "A", True, 1.5
+    ) == pytest.approx(0.5)
+
+
+def test_sum_of_squared_diffs_from_mean_precision_38_decimal():
+    column = pa.chunked_array(
+        [pa.array([Decimal(1), Decimal(2)], type=pa.decimal128(38, 0))]
+    )
+    accessor = ArrowBlockColumnAccessor(column)
+    result = accessor.sum_of_squared_diffs_from_mean(ignore_nulls=True)
+
+    assert result == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])

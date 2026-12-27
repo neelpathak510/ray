@@ -796,7 +796,12 @@ class ArrowBlockColumnAccessor(BlockColumnAccessor):
     def mean(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
-        res = pac.mean(self._column, skip_nulls=ignore_nulls)
+        column = self._column
+        if pyarrow.types.is_decimal(column.type):
+            # Arrow rounds a decimal mean to the column scale, so [1, 2] at
+            # scale 0 has mean 2 rather than 1.5. Std uses this mean for M2.
+            column = pac.cast(column, pyarrow.float64())
+        res = pac.mean(column, skip_nulls=ignore_nulls)
         return res.as_py() if as_py else res
 
     def sum_of_squared_diffs_from_mean(
@@ -815,9 +820,14 @@ class ArrowBlockColumnAccessor(BlockColumnAccessor):
         if is_boolean_arrow_type(column.type):
             # Treat booleans as 0/1: `subtract` has no boolean kernel.
             column = pac.cast(column, pyarrow.float64())
-        elif pyarrow.types.is_integer(column.type):
+        elif pyarrow.types.is_integer(column.type) or pyarrow.types.is_decimal(
+            column.type
+        ):
             # Subtracting the float mean casts integers to float64 with a checked
             # cast, which rejects values beyond 2**53. Cast without the check.
+            # Decimal subtract widens precision and fails at precision 38, and
+            # `power` returns float64, which left Std with a float M2 beside a
+            # Decimal mean.
             column = pac.cast(column, pyarrow.float64(), safe=False)
 
         res = pac.sum(pac.power(pac.subtract(column, mean), 2), skip_nulls=ignore_nulls)

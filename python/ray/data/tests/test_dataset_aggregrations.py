@@ -2,6 +2,7 @@ import math
 import random
 import sys
 import time
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -257,6 +258,36 @@ def test_std_integer_sum_overflow(
         ]
     )
     expected = np.std(values, ddof=1)
+
+    assert ds.std("A") == pytest.approx(expected)
+    assert ds.groupby("k").std("A").take_all() == [
+        {"k": 0, "std(A)": pytest.approx(expected)}
+    ]
+
+
+@pytest.mark.parametrize(
+    "decimal_type, blocks",
+    [
+        pytest.param(pa.decimal128(10, 0), [[1, 2]], id="single_block_scale0"),
+        pytest.param(pa.decimal128(10, 0), [[1, 2], [3, 4]], id="multi_block_scale0"),
+        pytest.param(pa.decimal128(10, 2), [[1, 2]], id="single_block_scale2"),
+        pytest.param(
+            pa.decimal128(38, 0), [[1, 2], [3, 4]], id="precision_38_multi_block"
+        ),
+    ],
+)
+def test_std_decimal(ray_start_regular_shared_2_cpus, decimal_type, blocks):
+    tables = [
+        pa.table(
+            {
+                "k": [0] * len(values),
+                "A": pa.array([Decimal(v) for v in values], type=decimal_type),
+            }
+        )
+        for values in blocks
+    ]
+    ds = ray.data.from_arrow(tables)
+    expected = np.std([v for values in blocks for v in values], ddof=1)
 
     assert ds.std("A") == pytest.approx(expected)
     assert ds.groupby("k").std("A").take_all() == [
