@@ -890,12 +890,15 @@ class Mean(AggregateFnV2[List[Union[int, float]], float]):
 
         sum_ = block_acc.sum(self._target_col_name, self._ignore_nulls)
 
-        if is_null(sum_):
+        if sum_ is None:
             # In case of ignore_nulls=False and column containing 'null'
             # return as is (to prevent unnecessary type conversions, when, for ex,
             # using Pandas and returning None)
             return sum_
 
+        # NaN is a float, not a missing accumulator: keep [sum, count] so later
+        # blocks can combine. Returning scalar NaN made ignore_nulls=False crash
+        # when Arrow schemas mixed list and double partials.
         return [sum_, count]
 
     def combine(
@@ -983,7 +986,7 @@ class Std(AggregateFnV2[List[Union[int, float]], float]):
         # Take the mean from the block rather than `sum / count`: an integer
         # sum can overflow and wrap around.
         mean = block_acc.mean(self._target_col_name, self._ignore_nulls)
-        if is_null(mean):
+        if mean is None:
             # If mean is null (e.g., ignore_nulls=False and a null was encountered),
             # return as is to prevent type conversions.
             return mean

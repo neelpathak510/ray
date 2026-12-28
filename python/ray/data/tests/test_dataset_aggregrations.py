@@ -314,5 +314,108 @@ def test_repeated_aggregations_keep_every_result(ray_start_regular_shared_2_cpus
     }
 
 
+def _dataset_with_one_nan(ds_format, num_blocks):
+    """1000 float values with a single NaN, matching issue #69386."""
+    values = np.arange(1000, dtype=float)
+    values[5] = np.nan
+    if ds_format == "pandas":
+        return ray.data.from_pandas(pd.DataFrame({"x": values})).repartition(num_blocks)
+
+    def add_nan(batch):
+        x = batch["id"].astype(float)
+        x[batch["id"] == 5] = np.nan
+        return {"x": x}
+
+    return ray.data.range(1000, override_num_blocks=num_blocks).map_batches(add_nan)
+
+
+def _finite_values_with_one_nan():
+    values = np.arange(1000, dtype=float)
+    values[5] = np.nan
+    return values[~np.isnan(values)]
+
+
+@pytest.mark.parametrize("num_blocks", [1, 8])
+@pytest.mark.parametrize("ds_format", ["arrow", "pandas"])
+def test_global_sum_mean_std_skip_nan_in_block(
+    ray_start_regular_shared_2_cpus, ds_format, num_blocks
+):
+    """A NaN is skipped like a null; the rest of the block still counts."""
+    ds = _dataset_with_one_nan(ds_format, num_blocks)
+    finite = _finite_values_with_one_nan()
+
+    assert ds.sum("x") == finite.sum()
+    assert ds.mean("x") == pytest.approx(finite.mean())
+    assert ds.std("x") == pytest.approx(finite.std(ddof=1))
+
+
+@pytest.mark.parametrize("ds_format", ["arrow", "pandas"])
+def test_global_sum_mean_std_all_nan_returns_none(
+    ray_start_regular_shared_2_cpus, ds_format
+):
+    if ds_format == "pandas":
+        ds = ray.data.from_pandas(pd.DataFrame({"x": [np.nan, np.nan, np.nan]}))
+    else:
+        ds = ray.data.from_arrow(pa.table({"x": [np.nan, np.nan, np.nan]}))
+
+    assert ds.sum("x") is None
+    assert pd.isnull(ds.mean("x"))
+    assert pd.isnull(ds.std("x"))
+
+
+@pytest.mark.parametrize("ds_format", ["arrow", "pandas"])
+def test_global_sum_mean_std_nan_ignore_nulls_false(
+    ray_start_regular_shared_2_cpus, ds_format
+):
+    """ignore_nulls=False keeps NaN/null propagation: pandas yields null, Arrow NaN."""
+    ds = _dataset_with_one_nan(ds_format, num_blocks=8)
+
+    if ds_format == "pandas":
+        assert ds.sum("x", ignore_nulls=False) is None
+        assert ds.mean("x", ignore_nulls=False) is None
+        assert ds.std("x", ignore_nulls=False) is None
+    else:
+        assert np.isnan(ds.sum("x", ignore_nulls=False))
+        assert np.isnan(ds.mean("x", ignore_nulls=False))
+        assert np.isnan(ds.std("x", ignore_nulls=False))
+
+
+def test_grouped_sum_mean_std_nan_still_propagates(ray_start_regular_shared_2_cpus):
+    """Grouped Arrow aggregations keep treating NaN as a value (#68471)."""
+
+    def add_group_and_nan(batch):
+        return {
+            "k": (batch["id"] % 2).astype(int),
+            "x": np.where(batch["id"] == 5, np.nan, batch["id"].astype(float)),
+        }
+
+    ds = ray.data.range(1000, override_num_blocks=8).map_batches(add_group_and_nan)
+    even = np.arange(0, 1000, 2, dtype=float)
+
+    sum_rows = {row["k"]: row["sum(x)"] for row in ds.groupby("k").sum("x").take_all()}
+    mean_rows = {
+        row["k"]: row["mean(x)"] for row in ds.groupby("k").mean("x").take_all()
+    }
+    std_rows = {row["k"]: row["std(x)"] for row in ds.groupby("k").std("x").take_all()}
+
+    assert np.isnan(sum_rows[1])
+    assert np.isnan(mean_rows[1])
+    assert np.isnan(std_rows[1])
+    assert sum_rows[0] == even.sum()
+    assert mean_rows[0] == pytest.approx(even.mean())
+    assert std_rows[0] == pytest.approx(even.std(ddof=1))
+
+
+def test_standard_scaler_skips_nan_in_arrow_block(ray_start_regular_shared_2_cpus):
+    from ray.data.preprocessors import StandardScaler
+
+    ds = _dataset_with_one_nan("arrow", num_blocks=8)
+    finite = _finite_values_with_one_nan()
+    scaler = StandardScaler(columns=["x"]).fit(ds)
+
+    assert scaler.stats_["mean(x)"] == pytest.approx(finite.mean())
+    assert scaler.stats_["std(x)"] == pytest.approx(finite.std(ddof=0))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
