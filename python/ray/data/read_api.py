@@ -2448,17 +2448,17 @@ def read_json(
         uncompressed JSON Lines file into byte ranges read by separate tasks:
         every such file when ``lines=True``, else only ``.jsonl`` files.
 
-        With ``lines=False`` it parses with ``pyarrow.json``, inferring column
-        types per piece, so a column of whole numbers early in a file and
-        decimals later is int64 in some blocks and double in others. Pieces
-        parse in parallel and each infers its own types, as V1 infers per file,
-        so no piece waits on another to agree on a type. Pass
-        ``parse_options=pyarrow.json.ParseOptions(explicit_schema=...)`` to pin
-        the types. A ``.jsonl`` file is expected to hold newline-delimited JSON
-        objects, one per line. A top-level JSON array, where the whole file is
-        one array instead of one object per line, is read only from a small
-        uncompressed ``.jsonl`` file; a compressed, unknown-size or split one
-        raises.
+        With ``lines=False`` it parses with ``pyarrow.json``. A ``.jsonl``
+        file is typed from every row, as V1 did, so pieces of a split file
+        share one schema: date-like strings stay strings when any row is not
+        a date, whole numbers and decimals unify to one type, and a key that
+        first appears late is present in :meth:`~ray.data.Dataset.schema`.
+        Pass ``parse_options=pyarrow.json.ParseOptions(explicit_schema=...)``
+        to pin the types and skip that inference pass. A ``.jsonl`` file is
+        expected to hold newline-delimited JSON objects, one per line. A
+        top-level JSON array, where the whole file is one array instead of
+        one object per line, is read only from a small uncompressed
+        ``.jsonl`` file; a compressed, unknown-size or split one raises.
 
         With ``lines=True`` it parses with ``pandas.read_json``, as V1 does,
         and produces pandas blocks, so the schema is known only once a block is

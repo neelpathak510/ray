@@ -93,10 +93,12 @@ def small_chunks(monkeypatch):
         (True, "a.jsonl.gz", 1),
     ],
 )
-def test_splits_only_json_lines_files(small_chunks, lines, path, num_rows):
-    indexer = JsonDatasourceV2(["/tmp"], lines=lines)._get_file_indexer()
+def test_splits_only_json_lines_files(tmp_path, small_chunks, lines, path, num_rows):
+    file = tmp_path / path
+    file.write_bytes(b'{"id": 1}\n' * 20)
+    indexer = JsonDatasourceV2([str(tmp_path)], lines=lines)._get_file_indexer()
     assert isinstance(indexer, LineChunkFileIndexer)
-    assert len(indexer._chunk_metadatas_of_file(FileInfo(path, 200))) == num_rows
+    assert len(indexer._chunk_metadatas_of_file(FileInfo(str(file), 200))) == num_rows
 
 
 def test_reads_files_whole_when_objects_may_span_lines(small_chunks):
@@ -431,6 +433,61 @@ def test_has_no_plan_time_schema_when_the_sample_found_no_file_columns(
         synthesized_columns=(PathColumn(),),
     )
     assert (scanner.read_schema() is not None) == has_schema
+
+
+def _schema_and_rows(datasource: JsonDatasourceV2, path: str):
+    blocks = _read_blocks(datasource, [path])
+    table = pa.concat_tables(blocks, promote_options="permissive")
+    rows = sorted(table.to_pylist(), key=lambda row: json.dumps(row, sort_keys=True))
+    return table.schema, rows, [block.schema for block in blocks]
+
+
+@pytest.mark.parametrize(
+    "rows, column",
+    [
+        pytest.param(
+            [{"shipped_at": ""}] * 20
+            + [{"shipped_at": "2026-07-01T09:30:00+02:00"}] * 20,
+            "shipped_at",
+            id="empty_then_offset_timestamps",
+        ),
+        pytest.param(
+            [{"d": "2026-07-01"}] * 20 + [{"d": "n/a"}] * 20,
+            "d",
+            id="dates_then_na",
+        ),
+        pytest.param(
+            [{"x": 7}] * 20 + [{"x": 7.0}] * 20,
+            "x",
+            id="ints_then_floats",
+        ),
+        pytest.param(
+            [{"id": i} for i in range(20)]
+            + [{"id": i, "late": "x"} for i in range(20, 40)],
+            "late",
+            id="late_key",
+        ),
+    ],
+)
+def test_split_json_lines_match_an_unsplit_read(tmp_path, monkeypatch, rows, column):
+    path = _write_jsonl(tmp_path / "a.jsonl", rows)
+
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(10**9))
+    unsplit_schema, unsplit_rows, _ = _schema_and_rows(JsonDatasourceV2([path]), path)
+
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", "64")
+    split_schema, split_rows, block_schemas = _schema_and_rows(
+        JsonDatasourceV2([path]), path
+    )
+
+    assert len(block_schemas) > 1
+    assert {schema.field(column).type for schema in block_schemas} == {
+        unsplit_schema.field(column).type
+    }
+    assert split_schema == unsplit_schema
+    assert split_rows == unsplit_rows
+    if column == "late":
+        assert "late" in split_schema.names
 
 
 def test_pins_column_types_across_pieces_with_an_explicit_schema(

@@ -3,7 +3,7 @@
 import copy
 import io
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -28,7 +28,9 @@ from ray.data._internal.datasource_v2.common.open_stream import (
     resolve_compression,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnitFragment
+from ray.data._internal.datasource_v2.interfaces.read_units import (
+    ReadUnitFragment,
+)
 from ray.data._internal.util import infer_compression
 from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import _add_partitions_to_dataframe
@@ -39,6 +41,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _STRADDLING_ERROR = "straddling object straddles two block boundaries"
+
+# Chunk metadata key for the schema inferred from every row of a split file.
+# Piece schemas cannot be unified after the fact: pyarrow turns a piece of
+# ISO timestamps into ``timestamp[s]`` and a piece that also has empty strings
+# into ``string``, and those types do not merge.
+FILE_SCHEMA_KEY = "json_schema"
 
 
 def is_json_lines_path(path: str) -> bool:
@@ -121,6 +129,63 @@ def parse_json(
         return read_with_python_json(buffer, path)
 
 
+def serialize_schema(schema: pa.Schema) -> bytes:
+    """Return ``schema`` as IPC bytes that survive a ``FileManifest`` round trip."""
+    return schema.serialize().to_pybytes()
+
+
+def deserialize_schema(value: Union[bytes, pa.Buffer, memoryview]) -> pa.Schema:
+    """Restore a schema stored by :func:`serialize_schema`."""
+    if isinstance(value, pa.Buffer):
+        buffer = value
+    else:
+        buffer = pa.py_buffer(bytes(value))
+    return pa.ipc.read_schema(pa.BufferReader(buffer))
+
+
+def parse_options_with_schema(
+    parse_options: pajson.ParseOptions, schema: Optional[pa.Schema]
+) -> pajson.ParseOptions:
+    """Return parse options that pin ``schema`` unless the user already did.
+
+    Args:
+        parse_options: The read's ``pyarrow.json`` parse options.
+        schema: Schema inferred from every row of the file, or ``None`` to
+            leave inference to pyarrow.
+
+    Returns:
+        ``parse_options``, or a copy whose ``explicit_schema`` is ``schema``.
+    """
+    if schema is None or parse_options.explicit_schema is not None:
+        return parse_options
+    pinned = copy.deepcopy(parse_options)
+    pinned.explicit_schema = schema
+    return pinned
+
+
+def infer_json_lines_schema(
+    path: str,
+    filesystem: "FileSystem",
+    *,
+    read_options: pajson.ReadOptions,
+    parse_options: pajson.ParseOptions,
+    open_stream_args: Dict[str, Any],
+) -> pa.Schema:
+    """Infer a JSON Lines file's schema from every row, as V1 ``read_json`` does.
+
+    Piece-wise inference is not equivalent: a later piece can widen a type or
+    introduce a key the earlier pieces never saw.
+    """
+    table = parse_json(
+        read_whole_json_file(path, filesystem, open_stream_args=open_stream_args),
+        path,
+        read_options=read_options,
+        parse_options=parse_options,
+        python_fallback=False,
+    )
+    return table.schema if table is not None else pa.schema([])
+
+
 class JsonFileReader(LineChunkableFileReader):
     """Reads JSON files whole and ``.jsonl`` files in byte-range chunks.
 
@@ -128,6 +193,11 @@ class JsonFileReader(LineChunkableFileReader):
     scanned as an in-memory fragment. A ``pyarrow.dataset`` JSON scan would
     infer the schema from its first block and drop keys that first appear
     later.
+
+    A split or streamed JSON Lines file is parsed with one schema inferred
+    from every row of that file, unless the user passed ``explicit_schema``.
+    Inferring each piece on its own would let pyarrow turn date-like strings
+    into timestamps in one piece and leave them as strings in another.
     """
 
     def __init__(
@@ -140,12 +210,48 @@ class JsonFileReader(LineChunkableFileReader):
         super().__init__(FileFormat.JSON, **line_chunkable_kwargs)
         self._read_options = read_options
         self._parse_options = parse_options
+        # Whole-file schemas for split files, filled from listing metadata.
+        self._schema_by_path: Dict[str, pa.Schema] = {}
 
     @override
     def _make_format(self) -> pds.JsonFileFormat:
         return pds.JsonFileFormat(
             read_options=self._read_options, parse_options=self._parse_options
         )
+
+    @override
+    def _get_fragments_to_read(
+        self,
+        dataset: pds.Dataset,
+        manifest: FileManifest,
+    ) -> List[ReadUnitFragment]:
+        self._schema_by_path = {
+            path: deserialize_schema(metadata[FILE_SCHEMA_KEY])
+            for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
+            if metadata is not None and FILE_SCHEMA_KEY in metadata
+        }
+        return super()._get_fragments_to_read(dataset, manifest)
+
+    def _schema_for_path(self, path: str) -> Optional[pa.Schema]:
+        """Return the whole-file schema to pin when parsing pieces of ``path``."""
+        if self._parse_options.explicit_schema is not None:
+            return None
+        schema = self._schema_by_path.get(path)
+        if schema is not None:
+            return schema
+        if not is_json_lines_path(path):
+            return None
+        # Listing omitted the schema: infer it here so a piece still sees
+        # every row of its file. Cache it for the rest of this task.
+        schema = infer_json_lines_schema(
+            path,
+            self._filesystem,
+            read_options=self._read_options,
+            parse_options=self._parse_options,
+            open_stream_args=self._open_stream_args,
+        )
+        self._schema_by_path[path] = schema
+        return schema
 
     @override
     def _iter_unit_tables(
@@ -184,6 +290,9 @@ class JsonFileReader(LineChunkableFileReader):
     ) -> Iterator[pa.Table]:
         """Read the stream in pieces of lines, each parsed like a split chunk."""
         path = fragment_to_read.unit.source
+        # Infer once from the whole stream so later pieces keep the same types
+        # and keys as a V1 whole-file read.
+        self._schema_for_path(path)
         with open_file_stream(path, self._filesystem, self._open_stream_args) as file:
             for piece in iter_line_pieces(file, self._chunk_size):
                 fragment = self._make_chunk_fragment(
@@ -219,7 +328,9 @@ class JsonFileReader(LineChunkableFileReader):
             pa.py_buffer(lines),
             path,
             read_options=read_options,
-            parse_options=self._parse_options,
+            parse_options=parse_options_with_schema(
+                self._parse_options, self._schema_for_path(path)
+            ),
             python_fallback=False,
         )
         assert table is not None

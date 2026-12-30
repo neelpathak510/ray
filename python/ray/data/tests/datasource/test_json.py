@@ -876,6 +876,104 @@ def test_read_json_selects_a_column_the_planning_sample_lacks(
     assert [v for v in ds.to_pandas()[column] if pd.notna(v)] == expected
 
 
+@pytest.mark.parametrize(
+    "rows, column",
+    [
+        pytest.param(
+            [
+                {
+                    "id": i,
+                    "shipped_at": "" if i < 40 else "2026-07-01T09:30:00+02:00",
+                }
+                for i in range(80)
+            ],
+            "shipped_at",
+            id="empty_then_offset_timestamps",
+        ),
+        pytest.param(
+            [{"id": i, "d": "2026-07-01" if i < 40 else "n/a"} for i in range(80)],
+            "d",
+            id="dates_then_na",
+        ),
+        pytest.param(
+            [{"id": i, "x": 7 if i < 40 else 7.0} for i in range(80)],
+            "x",
+            id="ints_then_floats",
+        ),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_json_split_file_matches_an_unsplit_read(
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    json_v2_small_chunks,
+    monkeypatch,
+    rows,
+    column,
+):
+    path = tmp_path / "data.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    split = ray.data.read_json(str(path))
+    split_schema = split.schema()
+    split_rows = sorted(split.take_all(), key=lambda row: row["id"])
+
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(10**9))
+    unsplit = ray.data.read_json(str(path))
+
+    assert split_schema == unsplit.schema()
+    assert column in split_schema.names
+    assert split_rows == sorted(unsplit.take_all(), key=lambda row: row["id"])
+    if column == "x":
+        assert split.groupby("x").count().take_all() == [{"x": 7.0, "count()": 80}]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_json_schema_includes_a_key_first_seen_after_the_sample(
+    ray_start_regular_shared, tmp_path, datasource_v2, restore_data_context, monkeypatch
+):
+    restore_data_context.use_datasource_v2 = True
+    # Larger than the 1 MiB plan-time sample, split into a few chunks so the
+    # read stays parallel without thousands of 256-byte pieces.
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(256 * 1024))
+    path = tmp_path / "data.jsonl"
+    rows = [{"id": i, "pad": "y" * 40} for i in range(25_000)] + [
+        {"id": -1, "pad": "y" * 40, "late": "x"}
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    ds = ray.data.read_json(str(path))
+
+    assert "late" in ds.schema().names
+    assert sorted(
+        ds.groupby("late").count().take_all(),
+        key=lambda row: (row["late"] is not None, row["late"] or ""),
+    ) == [
+        {"late": None, "count()": 25_000},
+        {"late": "x", "count()": 1},
+    ]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_json_explicit_schema_still_splits_a_large_file(
+    ray_start_regular_shared, tmp_path, datasource_v2, json_v2_small_chunks
+):
+    path = tmp_path / "data.jsonl"
+    path.write_text(
+        "".join(json.dumps({"price": 1 if i < 40 else 1.5}) + "\n" for i in range(80))
+    )
+    explicit = pa.schema([("price", pa.float64())])
+
+    ds = ray.data.read_json(
+        str(path),
+        parse_options=pajson.ParseOptions(explicit_schema=explicit),
+    )
+
+    assert ds.schema() == Schema(explicit)
+    assert ds.to_pandas()["price"].tolist() == [1.0] * 40 + [1.5] * 40
+
+
 @pytest.mark.parametrize("select", [None, ["id"], ["path", "country"]])
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_json_lines_matches_the_arrow_reader(

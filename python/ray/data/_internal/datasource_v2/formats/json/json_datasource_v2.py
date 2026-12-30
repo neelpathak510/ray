@@ -31,10 +31,13 @@ from ray.data._internal.datasource_v2.common.open_stream import (
     resolve_compression,
 )
 from ray.data._internal.datasource_v2.formats.json.json_file_reader import (
+    FILE_SCHEMA_KEY,
     JsonFileReader,
     PandasJsonLinesFileReader,
+    infer_json_lines_schema,
     is_json_lines_path,
     parse_json,
+    serialize_schema,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileIndexer,
@@ -61,7 +64,25 @@ _SCHEMA_SAMPLE_BYTES = 1 * MiB
 
 
 class _JsonLinesFileIndexer(LineChunkFileIndexer):
-    """Splits only ``.jsonl`` files: a ``.json`` file may be one document."""
+    """Splits only ``.jsonl`` files: a ``.json`` file may be one document.
+
+    A split file is parsed once while listing so every chunk can be read with
+    the schema of the whole file. Without that, each chunk would infer types
+    from its own rows.
+    """
+
+    def __init__(
+        self,
+        *,
+        filesystem: "FileSystem",
+        read_options: pajson.ReadOptions,
+        parse_options: pajson.ParseOptions,
+        **line_chunk_kwargs: Any,
+    ):
+        super().__init__(**line_chunk_kwargs)
+        self._filesystem = filesystem
+        self._read_options = read_options
+        self._parse_options = parse_options
 
     @override
     def _chunk_metadatas_of_file(
@@ -69,7 +90,21 @@ class _JsonLinesFileIndexer(LineChunkFileIndexer):
     ) -> List[Optional[ChunkMetadata]]:
         if not is_json_lines_path(file_info.path):
             return [None]
-        return super()._chunk_metadatas_of_file(file_info)
+        metadatas = super()._chunk_metadatas_of_file(file_info)
+        if metadatas == [None] or self._parse_options.explicit_schema is not None:
+            return metadatas
+        schema = infer_json_lines_schema(
+            file_info.path,
+            self._filesystem,
+            read_options=self._read_options,
+            parse_options=self._parse_options,
+            open_stream_args=self._open_stream_args,
+        )
+        serialized = serialize_schema(schema)
+        return [
+            None if metadata is None else {**metadata, FILE_SCHEMA_KEY: serialized}
+            for metadata in metadatas
+        ]
 
 
 def _read_json_sample(
@@ -126,8 +161,8 @@ class JsonScanner(ArrowFileScanner):
     ) -> Tuple["ArrowFileScanner", Optional[Expr]]:
         """Keep filters above the read, as V1 ``read_json`` does.
 
-        Column types are inferred per chunk, so a filter typed against the
-        sampled schema may not bind to every chunk.
+        The plan-time schema is a sample of the files, so a filter typed
+        against it may not bind to every file.
         """
         return self, predicate
 
@@ -189,9 +224,11 @@ class JsonDatasourceV2(LineChunkableDatasourceV2):
     lines.
 
     ``lines=True`` parses with pandas, as V1 does, and yields pandas blocks
-    with no plan-time schema. ``lines=False`` parses with ``pyarrow.json``,
-    and a whole file that isn't JSON Lines, such as a top-level array, falls
-    back to ``json.load`` as in V1.
+    with no plan-time schema. ``lines=False`` parses with ``pyarrow.json``.
+    Each split or streamed ``.jsonl`` file is typed from every row, matching
+    V1, unless ``parse_options.explicit_schema`` is set. A whole file that
+    isn't JSON Lines, such as a top-level array, falls back to ``json.load``
+    as in V1.
     """
 
     _FORMAT_NAME = "JSON"
@@ -226,6 +263,9 @@ class JsonDatasourceV2(LineChunkableDatasourceV2):
                 chunk_size=self._chunk_size,
                 ignore_missing_paths=self._ignore_missing_paths,
                 open_stream_args=self._open_stream_args,
+                filesystem=self._filesystem,
+                read_options=self._read_options,
+                parse_options=self._parse_options,
             )
         return super()._get_file_indexer()
 
@@ -234,6 +274,17 @@ class JsonDatasourceV2(LineChunkableDatasourceV2):
         # Sampling a Snappy file would decompress all of it on the driver.
         if self._lines or resolve_compression(path, self._open_stream_args) == "snappy":
             return pa.schema([])
+        # JSON Lines types and keys come from every row, as in V1. A 1 MiB
+        # prefix misses a key that first appears later and can type a column
+        # of dates as timestamps even when later rows are ``n/a``.
+        if is_json_lines_path(path):
+            return infer_json_lines_schema(
+                path,
+                self._filesystem,
+                read_options=self._read_options,
+                parse_options=self._parse_options,
+                open_stream_args=self._open_stream_args,
+            )
         sample, is_whole_file = _read_json_sample(
             path, self._filesystem, open_stream_args=self._open_stream_args
         )
